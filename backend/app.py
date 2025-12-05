@@ -6,6 +6,7 @@ import os
 import torch
 import pytesseract
 from PIL import Image
+import re
 
 # Initialize the Flask application
 app = Flask(__name__)
@@ -17,7 +18,7 @@ device = 0 if torch.cuda.is_available() else -1
 
 # Load the Named Entity Recognition (NER) pipeline from Hugging Face Transformers
 # Specify the model and the device to use
-ner_pipeline = pipeline("ner", model="dslim/bert-base-NER", device=device)
+ner_pipeline = pipeline("ner", model="dslim/bert-base-NER", device=device, aggregation_strategy="simple")
 
 def save_uploaded_file(uploaded_file):
     """
@@ -43,12 +44,21 @@ def extract_text_from_file(file_path, file_extension):
 
     Parameters:
     file_path (str): The path to the file.
-    file_extension (str): The file extension (e.g., '.pdf').
+    file_extension (str): The file extension (e.g., '.pdf', '.jpg').
 
     Returns:
     str: The extracted text from the file.
     """
-    if file_extension.lower() == 'pdf':
+    # Handle image files
+    if file_extension.lower() in ['jpg', 'jpeg', 'png']:
+        image = Image.open(file_path)
+        text = pytesseract.image_to_string(image)
+        if not text.strip():
+            raise ValueError("No text could be extracted from the image file.")
+        return text
+    
+    # Handle PDF files
+    elif file_extension.lower() == 'pdf':
         text = ""
         with pdfplumber.open(file_path) as pdf:
             for page_number, page in enumerate(pdf.pages):
@@ -66,7 +76,7 @@ def extract_text_from_file(file_path, file_extension):
             raise ValueError("No text could be extracted from the PDF file.")
         return text
     else:
-        # Try reading the text file with different encodings
+        # Handle text files
         try:
             with open(file_path, 'r', encoding='utf-8') as file:
                 return file.read()
@@ -74,14 +84,125 @@ def extract_text_from_file(file_path, file_extension):
             with open(file_path, 'r', encoding='latin-1') as file:
                 return file.read()
 
-@app.route('/analyze', methods=['POST'])
+def extract_email(text):
+    """Extract email addresses from text."""
+    email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+    emails = re.findall(email_pattern, text)
+    return emails[0] if emails else None
+
+def extract_phone(text):
+    """Extract phone numbers from text."""
+    # Support various phone formats
+    phone_patterns = [
+        r'\+?\d{1,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{1,4}[-.\s]?\d{1,9}',
+        r'\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}',
+        r'\d{10,}',
+    ]
+    
+    for pattern in phone_patterns:
+        phones = re.findall(pattern, text)
+        if phones:
+            # Return the first found phone number, cleaned up
+            return phones[0].strip()
+    return None
+
+def extract_name(text, entities):
+    """Extract name from text using NER entities."""
+    # Get the first PERSON entity as name
+    for entity in entities:
+        if entity['entity_group'] == 'PER':
+            return entity['word'].strip()
+    
+    # Fallback: try to get the first line as name
+    first_line = text.split('\n')[0].strip()
+    if len(first_line) < 50 and not any(char.isdigit() for char in first_line):
+        return first_line
+    
+    return None
+
+def extract_section_content(text, section_keywords):
+    """
+    Extract content from a specific section based on keywords.
+    
+    Parameters:
+    text (str): The full CV text
+    section_keywords (list): List of possible section header keywords
+    
+    Returns:
+    str: The extracted section content
+    """
+    lines = text.split('\n')
+    section_content = []
+    in_section = False
+    
+    # Common section headers that indicate a new section
+    other_sections = ['education', 'experience', 'work', 'skill', 'certificate', 
+                     'certification', 'project', 'award', 'achievement', 'summary',
+                     'objective', 'about', 'profile', 'reference', 'language']
+    
+    for i, line in enumerate(lines):
+        line_lower = line.lower().strip()
+        
+        # Check if this line is a section header we're looking for
+        if any(keyword.lower() in line_lower for keyword in section_keywords):
+            in_section = True
+            continue
+        
+        # Check if we've hit a new section
+        if in_section:
+            # If the line looks like a section header (short, possibly bold/caps)
+            is_header = (len(line.strip()) < 50 and 
+                        line.strip() and 
+                        any(section in line_lower for section in other_sections) and
+                        not any(keyword.lower() in line_lower for keyword in section_keywords))
+            
+            if is_header:
+                break
+            
+            # Add content to section
+            if line.strip():
+                section_content.append(line.strip())
+    
+    return '\n'.join(section_content) if section_content else None
+
+def parse_cv_structure(text):
+    """
+    Parse CV text and extract structured information.
+    
+    Parameters:
+    text (str): The extracted text from CV
+    
+    Returns:
+    dict: Structured CV information
+    """
+    # Run NER on the text
+    entities = ner_pipeline(text[:512])  # Limit to first 512 chars for name extraction
+    
+    # Extract structured fields
+    cv_data = {
+        "name": extract_name(text, entities),
+        "email": extract_email(text),
+        "phone": extract_phone(text),
+        "education": extract_section_content(text, ['Education', 'Academic', 'Degree']),
+        "skills": extract_section_content(text, ['Skills', 'Technical Skills', 'Competencies']),
+        "certificates": extract_section_content(text, ['Certificate', 'Certification', 'Certifications']),
+        "experience": extract_section_content(text, ['Experience', 'Work Experience', 'Employment', 'Work History'])
+    }
+    
+    return cv_data
+
+@app.route('/analyze', methods=['GET', 'POST'])
 def analyze_resume():
     """
-    Analyze the uploaded resume file to extract named entities.
+    Analyze the uploaded resume file to extract structured information.
 
     Returns:
-    Response: A JSON response containing extracted keywords or an error message.
+    Response: A JSON response containing structured CV data or an error message.
     """
+    if request.method == 'GET':
+        return jsonify({"message": "Send a POST request with a CV file to parse structured information."}), 200
+
+    temp_file_path = None
     try:
         # Check if a file is uploaded in the request
         if 'file' not in request.files:
@@ -91,26 +212,28 @@ def analyze_resume():
         if not uploaded_file:
             return jsonify({"error": "Empty file"}), 400
 
+        # Get file extension
+        file_extension = uploaded_file.filename.split('.')[-1]
+        
+        # Validate file type
+        allowed_extensions = ['pdf', 'txt', 'jpg', 'jpeg', 'png']
+        if file_extension.lower() not in allowed_extensions:
+            return jsonify({"error": f"Invalid file type. Allowed types: {', '.join(allowed_extensions)}"}), 400
+
         # Save the uploaded file temporarily
         temp_file_path = save_uploaded_file(uploaded_file)
 
         # Extract text from the file based on its extension
-        extracted_text = extract_text_from_file(temp_file_path, uploaded_file.filename.split('.')[-1])
+        extracted_text = extract_text_from_file(temp_file_path, file_extension)
 
         if not extracted_text.strip():
             return jsonify({"error": "No text extracted from the file"}), 400
 
-        # Process the extracted text with the NER model
-        named_entities = ner_pipeline(extracted_text)
+        # Parse the CV structure
+        cv_data = parse_cv_structure(extracted_text)
 
-        if not named_entities:
-            return jsonify({"message": "No named entities found"}), 200
-
-        # Extract keywords from the named entities
-        extracted_keywords = [entity['word'] for entity in named_entities]
-
-        # Return the extracted keywords as a JSON response
-        return jsonify({"keywords": extracted_keywords})
+        # Return the structured CV data as a JSON response
+        return jsonify(cv_data), 200
 
     except Exception as error:
         # Return an error response
@@ -118,8 +241,15 @@ def analyze_resume():
 
     finally:
         # Clean up the temporary file after processing
-        if os.path.exists(temp_file_path):
+        if temp_file_path and os.path.exists(temp_file_path):
             os.remove(temp_file_path)
+
+@app.route('/', methods=['GET'])
+def index():
+    """
+    Root route to verify the API is running.
+    """
+    return jsonify({"message": "CV Parsing API is running"})
 
 if __name__ == '__main__':
     # Run the Flask application in debug mode
